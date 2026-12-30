@@ -40,7 +40,13 @@ type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> L
 const WS_POPUP: DWORD = 0x80000000;
 const WS_VISIBLE: DWORD = 0x10000000;
 const WS_EX_TOPMOST: DWORD = 0x00000008;
+const WS_EX_TRANSPARENT: DWORD = 0x00000020;
 const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
+const WS_EX_LAYERED: DWORD = 0x00080000;
+const WS_EX_NOACTIVATE: DWORD = 0x08000000;
+const LWA_ALPHA: DWORD = 0x00000002;
+const MOD_SHIFT: UINT = 0x0004;
+const MOD_NOREPEAT: UINT = 0x4000;
 
 const WM_DESTROY: UINT = 0x0002;
 const WM_PAINT: UINT = 0x000F;
@@ -69,6 +75,7 @@ const VK_NUMPAD1: usize = 0x61;
 const VK_NUMPAD2: usize = 0x62;
 
 const HOTKEY_ID: i32 = 9001;
+const HOTKEY_ID_QUICK_FULL: i32 = 9002;
 const TRAY_ICON_ID: UINT = 1;
 
 const IDM_FULLSCREEN: usize = 101;
@@ -338,6 +345,7 @@ extern "system" {
     fn ReleaseCapture() -> BOOL;
     fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     fn ExcludeClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
+    fn SetLayeredWindowAttributes(hwnd: HWND, crKey: COLORREF, bAlpha: u8, dwFlags: DWORD) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -776,6 +784,53 @@ unsafe fn show_bar() {
     InvalidateRect(app.bar_hwnd, null(), 0);
 }
 
+unsafe fn show_flash(x: i32, y: i32, w: i32, h: i32) {
+    let app = get_app();
+    let cls = wide("QuickSnapFlashClass");
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        cls.as_ptr(),
+        wide("QuickSnapFlash").as_ptr(),
+        WS_POPUP | WS_VISIBLE,
+        x,
+        y,
+        w,
+        h,
+        null_mut(),
+        null_mut(),
+        app.hinstance,
+        null_mut(),
+    );
+    if hwnd.is_null() {
+        return;
+    }
+
+    let alphas: [u8; 6] = [190, 145, 100, 62, 32, 10];
+    for a in alphas {
+        SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+        UpdateWindow(hwnd);
+        Sleep(26);
+    }
+    DestroyWindow(hwnd);
+}
+
+unsafe extern "system" fn flash_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let white = CreateSolidBrush(rgb(255, 255, 255));
+            FillRect(hdc, &rc, white);
+            DeleteObject(white);
+            EndPaint(hwnd, &ps);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 unsafe fn capture_fullscreen() {
     if CAPTURING.swap(true, Ordering::SeqCst) {
         return;
@@ -796,6 +851,7 @@ unsafe fn capture_fullscreen() {
     save_and_copy_hbitmap(screen_dc, mi.rcMonitor.left, mi.rcMonitor.top, w, h, "Captured full screen");
     ReleaseDC(null_mut(), screen_dc);
 
+    show_flash(mi.rcMonitor.left, mi.rcMonitor.top, w, h);
     CAPTURING.store(false, Ordering::SeqCst);
 }
 
@@ -1090,6 +1146,7 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM
                 if rw >= 4 && rh >= 4 {
                     let lbl = format!("Captured region {}×{}", rw, rh);
                     save_and_copy_hbitmap(app.frozen_dc, r.left, r.top, rw, rh, &lbl);
+                    show_flash(app.virt_rect.left + r.left, app.virt_rect.top + r.top, rw, rh);
                 }
                 DestroyWindow(hwnd);
                 app.overlay_hwnd = null_mut();
@@ -1156,6 +1213,8 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, l
         WM_HOTKEY => {
             if wparam as i32 == HOTKEY_ID {
                 show_bar();
+            } else if wparam as i32 == HOTKEY_ID_QUICK_FULL {
+                capture_fullscreen();
             }
             0
         }
@@ -1184,6 +1243,7 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, l
         WM_DESTROY => {
             let app = get_app();
             UnregisterHotKey(hwnd, HOTKEY_ID);
+            UnregisterHotKey(hwnd, HOTKEY_ID_QUICK_FULL);
             let mut nid: NOTIFYICONDATAW = zeroed();
             nid.cbSize = size_of::<NOTIFYICONDATAW>() as DWORD;
             nid.hWnd = hwnd;
@@ -1286,6 +1346,21 @@ fn main() {
         };
         RegisterClassW(&wc_ov);
 
+        let flash_cls = wide("QuickSnapFlashClass");
+        let wc_flash = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(flash_wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: null_mut(),
+            hCursor: null_mut(),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: flash_cls.as_ptr(),
+        };
+        RegisterClassW(&wc_flash);
+
         let tray_hwnd = CreateWindowExW(
             0,
             tray_cls.as_ptr(),
@@ -1329,10 +1404,12 @@ fn main() {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
         nid.hIcon = tray_icon;
-        copy_wide(&mut nid.szTip, "QuickSnap (Rust/Win32 - Press PrtSc)");
+        copy_wide(&mut nid.szTip, "QuickSnap (PrtSc: menu | Shift+PrtSc: full)");
         Shell_NotifyIconW(NIM_ADD, &mut nid);
 
-        if RegisterHotKey(tray_hwnd, HOTKEY_ID, 0, VK_SNAPSHOT) == 0 {
+        let hk1 = RegisterHotKey(tray_hwnd, HOTKEY_ID, MOD_NOREPEAT, VK_SNAPSHOT);
+        let hk2 = RegisterHotKey(tray_hwnd, HOTKEY_ID_QUICK_FULL, MOD_SHIFT | MOD_NOREPEAT, VK_SNAPSHOT);
+        if hk1 == 0 || hk2 == 0 {
             show_balloon(
                 "QuickSnap - PrtSc busy",
                 "Turn off 'Use the Print screen key to open screen capture' in Settings > Accessibility > Keyboard, then restart QuickSnap.",
