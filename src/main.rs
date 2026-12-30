@@ -44,7 +44,9 @@ const WS_EX_TRANSPARENT: DWORD = 0x00000020;
 const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
 const WS_EX_LAYERED: DWORD = 0x00080000;
 const WS_EX_NOACTIVATE: DWORD = 0x08000000;
+const LWA_COLORKEY: DWORD = 0x00000001;
 const LWA_ALPHA: DWORD = 0x00000002;
+const BS_NULL: i32 = 1;
 const MOD_SHIFT: UINT = 0x0004;
 const MOD_NOREPEAT: UINT = 0x4000;
 
@@ -366,6 +368,8 @@ extern "system" {
     fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: DWORD) -> BOOL;
     fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
+    fn GetStockObject(i: i32) -> HGDIOBJ;
+    fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
     fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
     fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
     fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> BOOL;
@@ -784,6 +788,8 @@ unsafe fn show_bar() {
     InvalidateRect(app.bar_hwnd, null(), 0);
 }
 
+static mut FLASH_FRAME: i32 = 0;
+
 unsafe fn show_flash(x: i32, y: i32, w: i32, h: i32) {
     let app = get_app();
     let cls = wide("QuickSnapFlashClass");
@@ -805,11 +811,14 @@ unsafe fn show_flash(x: i32, y: i32, w: i32, h: i32) {
         return;
     }
 
-    let alphas: [u8; 6] = [190, 145, 100, 62, 32, 10];
-    for a in alphas {
-        SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+    // 11 smooth frames (~260 ms total): transparent glass/water ripple pulse
+    let alphas: [u8; 11] = [130, 155, 165, 155, 138, 118, 95, 72, 50, 30, 14];
+    for (i, a) in alphas.iter().enumerate() {
+        FLASH_FRAME = i as i32;
+        SetLayeredWindowAttributes(hwnd, rgb(0, 0, 0), *a, LWA_COLORKEY | LWA_ALPHA);
+        InvalidateRect(hwnd, null(), 0);
         UpdateWindow(hwnd);
-        Sleep(26);
+        Sleep(24);
     }
     DestroyWindow(hwnd);
 }
@@ -821,9 +830,80 @@ unsafe extern "system" fn flash_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, 
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc: RECT = zeroed();
             GetClientRect(hwnd, &mut rc);
-            let white = CreateSolidBrush(rgb(255, 255, 255));
-            FillRect(hdc, &rc, white);
-            DeleteObject(white);
+
+            let w = rc.right - rc.left;
+            let h = rc.bottom - rc.top;
+            let frame = FLASH_FRAME;
+            let t = (frame as f32) / 10.0;
+            // Smooth ease-out curve
+            let ease = 1.0 - (1.0 - t) * (1.0 - t);
+
+            // Pure black background (100% transparent via LWA_COLORKEY)
+            let clear = CreateSolidBrush(rgb(0, 0, 0));
+            FillRect(hdc, &rc, clear);
+            DeleteObject(clear);
+
+            let null_brush = GetStockObject(5); // HOLLOW_BRUSH
+            let old_b = SelectObject(hdc, null_brush);
+
+            // 1. Delicate glass-edge rim shimmer around the captured area
+            let inset = (ease * 6.0) as i32;
+            let rim_pen = CreatePen(PS_SOLID, if frame < 4 { 3 } else { 2 }, rgb(186, 236, 255));
+            let old_p = SelectObject(hdc, rim_pen);
+            RoundRect(
+                hdc,
+                rc.left + inset + 1,
+                rc.top + inset + 1,
+                rc.right - inset - 1,
+                rc.bottom - inset - 1,
+                14,
+                14,
+            );
+            SelectObject(hdc, old_p);
+            DeleteObject(rim_pen);
+
+            // 2. Concentric water ripples expanding smoothly from center
+            let cx = w / 2;
+            let cy = h / 2;
+            let min_dim = w.min(h) as f32;
+            let max_rx = (w as f32) * 0.48;
+            let max_ry = (h as f32) * 0.48;
+            let base_r = (min_dim * 0.08).max(20.0);
+
+            // Primary ripple
+            let rx1 = (base_r + (max_rx - base_r) * ease) as i32;
+            let ry1 = (base_r + (max_ry - base_r) * ease) as i32;
+            let p1 = CreatePen(PS_SOLID, if frame < 5 { 3 } else { 2 }, rgb(125, 211, 252));
+            let old_p1 = SelectObject(hdc, p1);
+            Ellipse(hdc, cx - rx1, cy - ry1, cx + rx1, cy + ry1);
+            SelectObject(hdc, old_p1);
+            DeleteObject(p1);
+
+            // Secondary trailing ripple
+            if t > 0.18 {
+                let t2 = ((t - 0.18) / 0.82).min(1.0);
+                let ease2 = 1.0 - (1.0 - t2) * (1.0 - t2);
+                let rx2 = (base_r + (max_rx * 0.82 - base_r) * ease2) as i32;
+                let ry2 = (base_r + (max_ry * 0.82 - base_r) * ease2) as i32;
+                let p2 = CreatePen(PS_SOLID, 2, rgb(212, 245, 255));
+                let old_p2 = SelectObject(hdc, p2);
+                Ellipse(hdc, cx - rx2, cy - ry2, cx + rx2, cy + ry2);
+                SelectObject(hdc, old_p2);
+                DeleteObject(p2);
+            }
+
+            // Inner soft highlight ring near the start
+            if t < 0.65 {
+                let t3 = (t / 0.65).min(1.0);
+                let r3 = (base_r * 0.5 + min_dim * 0.16 * t3) as i32;
+                let p3 = CreatePen(PS_SOLID, 1, rgb(235, 250, 255));
+                let old_p3 = SelectObject(hdc, p3);
+                Ellipse(hdc, cx - r3, cy - r3, cx + r3, cy + r3);
+                SelectObject(hdc, old_p3);
+                DeleteObject(p3);
+            }
+
+            SelectObject(hdc, old_b);
             EndPaint(hwnd, &ps);
             0
         }

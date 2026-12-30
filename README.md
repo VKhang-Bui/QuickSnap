@@ -8,7 +8,7 @@ A tiny, **zero-dependency pure Rust + Win32** Windows screenshot utility (~260 K
   - **Khu vực** (Flicker-free frozen overlay with drag-select & live `W × H` badge — hotkey `2` / `Enter`)
   - **`✕`** (Cancel — hotkey `Esc` or right-click)
 - **Press `Shift + PrtSc`** to **instant-capture full screen** without opening the bar.
-- Smooth white **flash fade-out effect** after every capture.
+- Transparent **glass/water ripple pulse effect** after every capture (no blinding white flash).
 - **DPI-aware** and **multi-monitor** virtual screen support.
 - Automatically **copies to Clipboard** and **saves PNG** (via native `gdiplus.dll`) to `%TEMP%\Screenshots`.
 - Runs quietly in the **system tray** with a custom icon and quick menu (capture, open temp folder, open Windows `PrtSc` settings, exit).
