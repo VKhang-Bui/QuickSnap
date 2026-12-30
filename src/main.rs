@@ -42,11 +42,7 @@ const WS_VISIBLE: DWORD = 0x10000000;
 const WS_EX_TOPMOST: DWORD = 0x00000008;
 const WS_EX_TRANSPARENT: DWORD = 0x00000020;
 const WS_EX_TOOLWINDOW: DWORD = 0x00000080;
-const WS_EX_LAYERED: DWORD = 0x00080000;
 const WS_EX_NOACTIVATE: DWORD = 0x08000000;
-const LWA_COLORKEY: DWORD = 0x00000001;
-const LWA_ALPHA: DWORD = 0x00000002;
-const BS_NULL: i32 = 1;
 const MOD_SHIFT: UINT = 0x0004;
 const MOD_NOREPEAT: UINT = 0x4000;
 
@@ -347,7 +343,7 @@ extern "system" {
     fn ReleaseCapture() -> BOOL;
     fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     fn ExcludeClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    fn SetLayeredWindowAttributes(hwnd: HWND, crKey: COLORREF, bAlpha: u8, dwFlags: DWORD) -> BOOL;
+    fn IsWindowVisible(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -363,13 +359,20 @@ extern "system" {
         hSection: HANDLE,
         offset: DWORD,
     ) -> HBITMAP;
+    fn GetDIBits(
+        hdc: HDC,
+        hbm: HBITMAP,
+        start: UINT,
+        cLines: UINT,
+        lpvBits: *mut core::ffi::c_void,
+        lpbmi: *mut BITMAPINFO,
+        usage: UINT,
+    ) -> i32;
     fn CreateBitmap(nWidth: i32, nHeight: i32, nPlanes: UINT, nBitCount: UINT, lpBits: *const core::ffi::c_void) -> HBITMAP;
     fn SelectObject(hdc: HDC, h: HGDIOBJ) -> HGDIOBJ;
     fn DeleteObject(ho: HGDIOBJ) -> BOOL;
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: DWORD) -> BOOL;
     fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
-    fn GetStockObject(i: i32) -> HGDIOBJ;
-    fn Ellipse(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> BOOL;
     fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
     fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
     fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> BOOL;
@@ -665,11 +668,11 @@ unsafe fn create_custom_tray_icon() -> HICON {
     }
 }
 
-unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: i32, label: &str) {
+unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: i32, label: &str) -> Vec<u32> {
     let dir = save_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         show_balloon("QuickSnap Error", &e.to_string(), NIIF_ERROR);
-        return;
+        return Vec::new();
     }
 
     let screen_dc = GetDC(null_mut());
@@ -678,6 +681,28 @@ unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: 
     let old = SelectObject(mem_dc, hbmp);
     BitBlt(mem_dc, 0, 0, w, h, src_dc, src_x, src_y, SRCCOPY);
     SelectObject(mem_dc, old);
+
+    // Extract top-down 32-bit BGRA pixels (hbmp must NOT be selected into mem_dc)
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    let mut orig_pixels = vec![0u32; (w as usize) * (h as usize)];
+    let got_lines = GetDIBits(
+        mem_dc,
+        hbmp,
+        0,
+        h as UINT,
+        orig_pixels.as_mut_ptr() as *mut _,
+        &mut bmi,
+        DIB_RGB_COLORS,
+    );
+    if got_lines == 0 {
+        orig_pixels.clear();
+    }
 
     // Save PNG via GDI+
     let mut st: SYSTEMTIME = zeroed();
@@ -720,6 +745,7 @@ unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: 
     } else {
         show_balloon("QuickSnap Error", "Could not save PNG file.", NIIF_ERROR);
     }
+    orig_pixels
 }
 
 unsafe fn open_save_dir() {
@@ -737,12 +763,17 @@ unsafe fn open_keyboard_settings() {
     ShellExecuteW(null_mut(), op.as_ptr(), uri.as_ptr(), null(), null(), SW_SHOW);
 }
 
-unsafe fn hide_bar() {
+unsafe fn hide_bar() -> bool {
     let app = get_app();
-    if !app.bar_hwnd.is_null() {
+    if !app.bar_hwnd.is_null() && IsWindowVisible(app.bar_hwnd) != 0 {
         ShowWindow(app.bar_hwnd, SW_HIDE);
         app.bar_hover = 0;
+        return true;
     }
+    if !app.bar_hwnd.is_null() {
+        app.bar_hover = 0;
+    }
+    false
 }
 
 unsafe fn show_bar() {
@@ -788,15 +819,91 @@ unsafe fn show_bar() {
     InvalidateRect(app.bar_hwnd, null(), 0);
 }
 
-static mut FLASH_FRAME: i32 = 0;
+static mut RIPPLE_DC: HDC = null_mut();
+static mut RIPPLE_W: i32 = 0;
+static mut RIPPLE_H: i32 = 0;
 
-unsafe fn show_flash(x: i32, y: i32, w: i32, h: i32) {
+#[inline(always)]
+fn sample_bilinear_fast(src: &[u32], w: usize, h: usize, sx: f32, sy: f32) -> (i32, i32, i32) {
+    let sx = sx.clamp(0.0, (w - 1) as f32);
+    let sy = sy.clamp(0.0, (h - 1) as f32);
+    let x0 = sx as usize;
+    let y0 = sy as usize;
+    let x1 = if x0 + 1 < w { x0 + 1 } else { x0 };
+    let y1 = if y0 + 1 < h { y0 + 1 } else { y0 };
+
+    let fx = ((sx - x0 as f32) * 256.0) as i32;
+    let fy = ((sy - y0 as f32) * 256.0) as i32;
+    let ifx = 256 - fx;
+    let ify = 256 - fy;
+
+    let w00 = (ifx * ify) >> 8;
+    let w10 = (fx * ify) >> 8;
+    let w01 = (ifx * fy) >> 8;
+    let w11 = 256 - w00 - w10 - w01;
+
+    let row0 = y0 * w;
+    let row1 = y1 * w;
+    let p00 = src[row0 + x0];
+    let p10 = src[row0 + x1];
+    let p01 = src[row1 + x0];
+    let p11 = src[row1 + x1];
+
+    let b = ((p00 & 0xFF) as i32 * w00
+        + (p10 & 0xFF) as i32 * w10
+        + (p01 & 0xFF) as i32 * w01
+        + (p11 & 0xFF) as i32 * w11)
+        >> 8;
+    let g = (((p00 >> 8) & 0xFF) as i32 * w00
+        + ((p10 >> 8) & 0xFF) as i32 * w10
+        + ((p01 >> 8) & 0xFF) as i32 * w01
+        + ((p11 >> 8) & 0xFF) as i32 * w11)
+        >> 8;
+    let r = (((p00 >> 16) & 0xFF) as i32 * w00
+        + ((p10 >> 16) & 0xFF) as i32 * w10
+        + ((p01 >> 16) & 0xFF) as i32 * w01
+        + ((p11 >> 16) & 0xFF) as i32 * w11)
+        >> 8;
+    (b, g, r)
+}
+
+unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
+    if w < 16 || h < 16 || orig.len() != (w as usize) * (h as usize) {
+        return;
+    }
+
     let app = get_app();
+    let screen_dc = GetDC(null_mut());
+    let mem_dc = CreateCompatibleDC(screen_dc);
+
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if dib.is_null() || bits.is_null() {
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
+        return;
+    }
+    let old_obj = SelectObject(mem_dc, dib);
+    let dst = std::slice::from_raw_parts_mut(bits as *mut u32, orig.len());
+    dst.copy_from_slice(orig);
+
+    RIPPLE_DC = mem_dc;
+    RIPPLE_W = w;
+    RIPPLE_H = h;
+
     let cls = wide("QuickSnapFlashClass");
     let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
         cls.as_ptr(),
-        wide("QuickSnapFlash").as_ptr(),
+        wide("QuickSnapRipple").as_ptr(),
         WS_POPUP | WS_VISIBLE,
         x,
         y,
@@ -808,19 +915,176 @@ unsafe fn show_flash(x: i32, y: i32, w: i32, h: i32) {
         null_mut(),
     );
     if hwnd.is_null() {
+        RIPPLE_DC = null_mut();
+        SelectObject(mem_dc, old_obj);
+        DeleteObject(dib);
+        DeleteDC(mem_dc);
+        ReleaseDC(null_mut(), screen_dc);
         return;
     }
 
-    // 11 smooth frames (~260 ms total): transparent glass/water ripple pulse
-    let alphas: [u8; 11] = [130, 155, 165, 155, 138, 118, 95, 72, 50, 30, 14];
-    for (i, a) in alphas.iter().enumerate() {
-        FLASH_FRAME = i as i32;
-        SetLayeredWindowAttributes(hwnd, rgb(0, 0, 0), *a, LWA_COLORKEY | LWA_ALPHA);
-        InvalidateRect(hwnd, null(), 0);
-        UpdateWindow(hwnd);
-        Sleep(24);
+    // Precompute 257-entry wave LUT (zero sin/cos calls inside the pixel loop)
+    let mut lut_disp = [0.0f32; 257];
+    let mut lut_slope = [0.0f32; 257];
+    for i in 0..=256 {
+        let u = ((i as f32) / 128.0 - 1.0) * std::f32::consts::PI;
+        let c = 0.5 * (1.0 + u.cos());
+        let env = c * c;
+        let phase = u * 1.65;
+        lut_disp[i] = phase.sin() * env;
+        lut_slope[i] = phase.cos() * env;
     }
+
+    let wu = w as usize;
+    let hu = h as usize;
+    let cx = (w as f32) * 0.5;
+    let cy = (h as f32) * 0.5;
+    let max_r = (cx * cx + cy * cy).sqrt() * 1.08;
+    let min_dim = (w.min(h) as f32).max(64.0);
+    let band = (min_dim * 0.14).clamp(36.0, 150.0);
+    let max_disp = (min_dim * 0.020).clamp(6.0, 20.0);
+    let lut_scale = 128.0 / band;
+
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4)
+        .max(1);
+
+    let frames = 18;
+    let wnd_dc = GetDC(hwnd);
+
+    let mut has_prev = false;
+    let mut prev_min_x = 0usize;
+    let mut prev_max_x = 0usize;
+    let mut prev_min_y = 0usize;
+    let mut prev_max_y = 0usize;
+
+    for f in 0..frames {
+        let t0 = std::time::Instant::now();
+        let p = (f as f32) / ((frames - 1) as f32);
+        let ease = 1.0 - (1.0 - p).powi(2);
+        let wave_r = ease * max_r;
+        let attack = (p / 0.10).min(1.0);
+        let decay = (1.0 - p).powf(1.3);
+        let strength = max_disp * attack * decay;
+        let sheen_amp = 22.0 * attack * decay;
+
+        // Restore only the previous frame's dirty box
+        if has_prev {
+            for py in prev_min_y..=prev_max_y {
+                let row = py * wu;
+                dst[row + prev_min_x..=row + prev_max_x]
+                    .copy_from_slice(&orig[row + prev_min_x..=row + prev_max_x]);
+            }
+        }
+
+        let inner_r = (wave_r - band).max(0.0);
+        let outer_r = wave_r + band;
+        let inner_r2 = inner_r * inner_r;
+        let outer_r2 = outer_r * outer_r;
+
+        let min_x = ((cx - outer_r).floor() as i32).max(0) as usize;
+        let max_x = ((cx + outer_r).ceil() as i32).min(w - 1) as usize;
+        let min_y = ((cy - outer_r).floor() as i32).max(0) as usize;
+        let max_y = ((cy + outer_r).ceil() as i32).min(h - 1) as usize;
+
+        let active_rows = max_y - min_y + 1;
+        let rows_per_thread = (active_rows + threads - 1) / threads;
+        let active_slice = &mut dst[min_y * wu..(max_y + 1) * wu];
+        let lut_disp_ref = &lut_disp;
+        let lut_slope_ref = &lut_slope;
+
+        std::thread::scope(|s| {
+            for (ci, chunk) in active_slice.chunks_mut(rows_per_thread * wu).enumerate() {
+                let chunk_start_y = min_y + ci * rows_per_thread;
+                let chunk_rows = chunk.len() / wu;
+                s.spawn(move || {
+                    for ry in 0..chunk_rows {
+                        let py = chunk_start_y + ry;
+                        let py_f = py as f32;
+                        let dy = py_f - cy;
+                        let dy2 = dy * dy;
+                        let out_row = &mut chunk[ry * wu..(ry + 1) * wu];
+                        for px in min_x..=max_x {
+                            let px_f = px as f32;
+                            let dx = px_f - cx;
+                            let d2 = dx * dx + dy2;
+                            if d2 < inner_r2 || d2 > outer_r2 || d2 < 1.0 {
+                                continue;
+                            }
+                            let d = d2.sqrt();
+                            let lut_f = (d - wave_r) * lut_scale + 128.0;
+                            let idx = if lut_f <= 0.0 {
+                                0
+                            } else if lut_f >= 256.0 {
+                                256
+                            } else {
+                                lut_f as usize
+                            };
+
+                            let disp = lut_disp_ref[idx] * strength;
+                            let slope = lut_slope_ref[idx];
+                            let inv_d = 1.0 / d;
+                            let ux = dx * inv_d;
+                            let uy = dy * inv_d;
+
+                            let (mut b, mut g, mut r) =
+                                sample_bilinear_fast(orig, wu, hu, px_f - ux * disp, py_f - uy * disp);
+
+                            let light = ((ux * -0.707 + uy * -0.707) * slope * sheen_amp) as i32;
+                            r = (r + light).clamp(0, 255);
+                            g = (g + light).clamp(0, 255);
+                            b = (b + light + (light / 8)).clamp(0, 255);
+
+                            out_row[px] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                        }
+                    }
+                });
+            }
+        });
+
+        let (bx0, by0, bx1, by1) = if has_prev {
+            (
+                prev_min_x.min(min_x),
+                prev_min_y.min(min_y),
+                prev_max_x.max(max_x),
+                prev_max_y.max(max_y),
+            )
+        } else {
+            (min_x, min_y, max_x, max_y)
+        };
+        BitBlt(
+            wnd_dc,
+            bx0 as i32,
+            by0 as i32,
+            (bx1 - bx0 + 1) as i32,
+            (by1 - by0 + 1) as i32,
+            mem_dc,
+            bx0 as i32,
+            by0 as i32,
+            SRCCOPY,
+        );
+
+        has_prev = true;
+        prev_min_x = min_x;
+        prev_max_x = max_x;
+        prev_min_y = min_y;
+        prev_max_y = max_y;
+
+        let elapsed = t0.elapsed().as_millis() as i32;
+        let wait = 16 - elapsed;
+        if wait > 0 {
+            Sleep(wait as DWORD);
+        }
+    }
+
+    ReleaseDC(hwnd, wnd_dc);
     DestroyWindow(hwnd);
+    RIPPLE_DC = null_mut();
+    SelectObject(mem_dc, old_obj);
+    DeleteObject(dib);
+    DeleteDC(mem_dc);
+    ReleaseDC(null_mut(), screen_dc);
 }
 
 unsafe extern "system" fn flash_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -828,82 +1092,9 @@ unsafe extern "system" fn flash_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, 
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = zeroed();
-            GetClientRect(hwnd, &mut rc);
-
-            let w = rc.right - rc.left;
-            let h = rc.bottom - rc.top;
-            let frame = FLASH_FRAME;
-            let t = (frame as f32) / 10.0;
-            // Smooth ease-out curve
-            let ease = 1.0 - (1.0 - t) * (1.0 - t);
-
-            // Pure black background (100% transparent via LWA_COLORKEY)
-            let clear = CreateSolidBrush(rgb(0, 0, 0));
-            FillRect(hdc, &rc, clear);
-            DeleteObject(clear);
-
-            let null_brush = GetStockObject(5); // HOLLOW_BRUSH
-            let old_b = SelectObject(hdc, null_brush);
-
-            // 1. Delicate glass-edge rim shimmer around the captured area
-            let inset = (ease * 6.0) as i32;
-            let rim_pen = CreatePen(PS_SOLID, if frame < 4 { 3 } else { 2 }, rgb(186, 236, 255));
-            let old_p = SelectObject(hdc, rim_pen);
-            RoundRect(
-                hdc,
-                rc.left + inset + 1,
-                rc.top + inset + 1,
-                rc.right - inset - 1,
-                rc.bottom - inset - 1,
-                14,
-                14,
-            );
-            SelectObject(hdc, old_p);
-            DeleteObject(rim_pen);
-
-            // 2. Concentric water ripples expanding smoothly from center
-            let cx = w / 2;
-            let cy = h / 2;
-            let min_dim = w.min(h) as f32;
-            let max_rx = (w as f32) * 0.48;
-            let max_ry = (h as f32) * 0.48;
-            let base_r = (min_dim * 0.08).max(20.0);
-
-            // Primary ripple
-            let rx1 = (base_r + (max_rx - base_r) * ease) as i32;
-            let ry1 = (base_r + (max_ry - base_r) * ease) as i32;
-            let p1 = CreatePen(PS_SOLID, if frame < 5 { 3 } else { 2 }, rgb(125, 211, 252));
-            let old_p1 = SelectObject(hdc, p1);
-            Ellipse(hdc, cx - rx1, cy - ry1, cx + rx1, cy + ry1);
-            SelectObject(hdc, old_p1);
-            DeleteObject(p1);
-
-            // Secondary trailing ripple
-            if t > 0.18 {
-                let t2 = ((t - 0.18) / 0.82).min(1.0);
-                let ease2 = 1.0 - (1.0 - t2) * (1.0 - t2);
-                let rx2 = (base_r + (max_rx * 0.82 - base_r) * ease2) as i32;
-                let ry2 = (base_r + (max_ry * 0.82 - base_r) * ease2) as i32;
-                let p2 = CreatePen(PS_SOLID, 2, rgb(212, 245, 255));
-                let old_p2 = SelectObject(hdc, p2);
-                Ellipse(hdc, cx - rx2, cy - ry2, cx + rx2, cy + ry2);
-                SelectObject(hdc, old_p2);
-                DeleteObject(p2);
+            if !RIPPLE_DC.is_null() {
+                BitBlt(hdc, 0, 0, RIPPLE_W, RIPPLE_H, RIPPLE_DC, 0, 0, SRCCOPY);
             }
-
-            // Inner soft highlight ring near the start
-            if t < 0.65 {
-                let t3 = (t / 0.65).min(1.0);
-                let r3 = (base_r * 0.5 + min_dim * 0.16 * t3) as i32;
-                let p3 = CreatePen(PS_SOLID, 1, rgb(235, 250, 255));
-                let old_p3 = SelectObject(hdc, p3);
-                Ellipse(hdc, cx - r3, cy - r3, cx + r3, cy + r3);
-                SelectObject(hdc, old_p3);
-                DeleteObject(p3);
-            }
-
-            SelectObject(hdc, old_b);
             EndPaint(hwnd, &ps);
             0
         }
@@ -915,8 +1106,9 @@ unsafe fn capture_fullscreen() {
     if CAPTURING.swap(true, Ordering::SeqCst) {
         return;
     }
-    hide_bar();
-    Sleep(140);
+    if hide_bar() {
+        Sleep(120);
+    }
 
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
@@ -928,10 +1120,10 @@ unsafe fn capture_fullscreen() {
     let w = mi.rcMonitor.right - mi.rcMonitor.left;
     let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
     let screen_dc = GetDC(null_mut());
-    save_and_copy_hbitmap(screen_dc, mi.rcMonitor.left, mi.rcMonitor.top, w, h, "Captured full screen");
+    let orig = save_and_copy_hbitmap(screen_dc, mi.rcMonitor.left, mi.rcMonitor.top, w, h, "Captured full screen");
     ReleaseDC(null_mut(), screen_dc);
 
-    show_flash(mi.rcMonitor.left, mi.rcMonitor.top, w, h);
+    show_ripple(mi.rcMonitor.left, mi.rcMonitor.top, w, h, &orig);
     CAPTURING.store(false, Ordering::SeqCst);
 }
 
@@ -1095,7 +1287,7 @@ unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lp
             match bar_hit_test(x, y) {
                 1 => capture_fullscreen(),
                 2 => capture_region(),
-                3 => hide_bar(),
+                3 => { hide_bar(); }
                 _ => {}
             }
             0
@@ -1225,8 +1417,8 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM
                 ShowWindow(hwnd, SW_HIDE);
                 if rw >= 4 && rh >= 4 {
                     let lbl = format!("Captured region {}×{}", rw, rh);
-                    save_and_copy_hbitmap(app.frozen_dc, r.left, r.top, rw, rh, &lbl);
-                    show_flash(app.virt_rect.left + r.left, app.virt_rect.top + r.top, rw, rh);
+                    let orig = save_and_copy_hbitmap(app.frozen_dc, r.left, r.top, rw, rh, &lbl);
+                    show_ripple(app.virt_rect.left + r.left, app.virt_rect.top + r.top, rw, rh, &orig);
                 }
                 DestroyWindow(hwnd);
                 app.overlay_hwnd = null_mut();
