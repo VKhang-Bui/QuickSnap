@@ -3,12 +3,14 @@
 A tiny, **zero-dependency pure Rust + Win32** Windows screenshot utility (~260 KB standalone `.exe`, **~1.6 MB private RAM**, ~9.7 MB working set — no `.NET`, no Electron, no WebView2, no external crates).
 
 ## Features
-- **Press `PrtSc`** to open a rounded dark floating capture bar:
+- **Press `PrtSc`** to freeze & dim the screen with a rounded dark floating capture bar:
   - **Toàn màn hình** (Full screen — hotkey `1`)
-  - **Khu vực** (Flicker-free frozen overlay with drag-select & live `W × H` badge — hotkey `2` / `Enter`)
+  - **Khu vực** (Region drag-select overlay with live `W × H` badge — hotkey `2` / `Enter`, **no ripple**)
+  - **Click & drag anywhere on the dimmed screen** to start a **Region** capture immediately without clicking the bar first
   - **`✕`** (Cancel — hotkey `Esc` or right-click)
-- **Press `Shift + PrtSc`** to **instant-capture full screen** without opening the bar.
-- Borderless real-time **liquid-glass water-ripple refraction shader** after every capture (pure Rust CPU bilinear pixel displacement + subtle optical dispersion & specular crest sheen, ~60 FPS, zero external crates).
+- **Press `Shift + PrtSc`** to **instant-capture full screen** without opening the overlay.
+- Gentle, long-wavelength **60 FPS liquid-glass water ripple** on **full-screen** captures (2×2 block LUT + fixed-point bilinear sampling, zero external crates, zero borders).
+- **Anti-spam hotkey queue flushing** so pressing `PrtSc` / `Shift + PrtSc` rapidly only captures once instead of stacking up repeats.
 - **DPI-aware** and **multi-monitor** virtual screen support.
 - Automatically **copies to Clipboard** and **saves PNG** (via native `gdiplus.dll`) to `%TEMP%\Screenshots`.
 - Runs quietly in the **system tray** with a custom icon and quick menu (capture, open temp folder, open Windows `PrtSc` settings, exit).

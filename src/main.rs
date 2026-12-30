@@ -6,8 +6,7 @@ use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 type BOOL = i32;
 type UINT = u32;
@@ -32,7 +31,6 @@ type HGDIOBJ = *mut core::ffi::c_void;
 type HFONT = *mut core::ffi::c_void;
 type HMONITOR = *mut core::ffi::c_void;
 type HPEN = *mut core::ffi::c_void;
-type HRGN = *mut core::ffi::c_void;
 type COLORREF = u32;
 type ATOM = u16;
 type WNDPROC = Option<unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT>;
@@ -48,21 +46,20 @@ const MOD_NOREPEAT: UINT = 0x4000;
 
 const WM_DESTROY: UINT = 0x0002;
 const WM_PAINT: UINT = 0x000F;
-const WM_CLOSE: UINT = 0x0010;
-const WM_ACTIVATE: UINT = 0x0006;
+const WM_SETCURSOR: UINT = 0x0020;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_COMMAND: UINT = 0x0111;
 const WM_MOUSEMOVE: UINT = 0x0200;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_LBUTTONUP: UINT = 0x0202;
+const WM_LBUTTONDBLCLK: UINT = 0x0203;
 const WM_RBUTTONDOWN: UINT = 0x0204;
 const WM_RBUTTONUP: UINT = 0x0205;
-const WM_LBUTTONDBLCLK: UINT = 0x0203;
 const WM_HOTKEY: UINT = 0x0312;
 const WM_APP: UINT = 0x8000;
 const WM_TRAYICON: UINT = WM_APP + 1;
 
-const WA_INACTIVE: usize = 0;
+const PM_REMOVE: UINT = 0x0001;
 
 const VK_RETURN: usize = 0x0D;
 const VK_ESCAPE: usize = 0x1B;
@@ -122,14 +119,14 @@ const DT_VCENTER: UINT = 0x0004;
 const DT_SINGLELINE: UINT = 0x0020;
 const PS_SOLID: i32 = 0;
 
-const DWMWA_WINDOW_CORNER_PREFERENCE: DWORD = 33;
-const DWMWCP_ROUND: i32 = 2;
-
 const AC_SRC_OVER: u8 = 0x00;
 
 const ERROR_SUCCESS_GDIPLUS: i32 = 0;
 const BI_RGB: DWORD = 0;
 const DIB_RGB_COLORS: UINT = 0;
+
+const BAR_W: i32 = 372;
+const BAR_H: i32 = 56;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -282,6 +279,7 @@ extern "system" {
     fn CloseHandle(hObject: HANDLE) -> BOOL;
     fn Sleep(dwMilliseconds: DWORD);
     fn GetLocalTime(lpSystemTime: *mut SYSTEMTIME);
+    fn GetTickCount64() -> u64;
     fn LoadLibraryW(lpLibFileName: *const WCHAR) -> HINSTANCE;
     fn GetProcAddress(hModule: HINSTANCE, lpProcName: *const u8) -> *const core::ffi::c_void;
 }
@@ -311,6 +309,7 @@ extern "system" {
     fn SetForegroundWindow(hWnd: HWND) -> BOOL;
     fn PostQuitMessage(nExitCode: i32);
     fn GetMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT) -> BOOL;
+    fn PeekMessageW(lpMsg: *mut MSG, hWnd: HWND, wMsgFilterMin: UINT, wMsgFilterMax: UINT, wRemoveMsg: UINT) -> BOOL;
     fn TranslateMessage(lpMsg: *const MSG) -> BOOL;
     fn DispatchMessageW(lpMsg: *const MSG) -> LRESULT;
     fn RegisterHotKey(hWnd: HWND, id: i32, fsModifiers: UINT, vk: UINT) -> BOOL;
@@ -321,6 +320,7 @@ extern "system" {
     fn DestroyMenu(hMenu: HMENU) -> BOOL;
     fn GetCursorPos(lpPoint: *mut POINT) -> BOOL;
     fn LoadCursorW(hInstance: HINSTANCE, lpCursorName: *const WCHAR) -> HCURSOR;
+    fn SetCursor(hCursor: HCURSOR) -> HCURSOR;
     fn LoadIconW(hInstance: HINSTANCE, lpIconName: *const WCHAR) -> HICON;
     fn CreateIconIndirect(piconinfo: *const ICONINFO) -> HICON;
     fn DestroyIcon(hIcon: HICON) -> BOOL;
@@ -332,7 +332,6 @@ extern "system" {
     fn BeginPaint(hWnd: HWND, lpPaint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(hWnd: HWND, lpPaint: *const PAINTSTRUCT) -> BOOL;
     fn FillRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
-    fn FrameRect(hDC: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     fn DrawTextW(hdc: HDC, lpchText: *const WCHAR, cchText: i32, lprc: *mut RECT, format: UINT) -> i32;
     fn InvalidateRect(hWnd: HWND, lpRect: *const RECT, bErase: BOOL) -> BOOL;
     fn OpenClipboard(hWndNewOwner: HWND) -> BOOL;
@@ -341,9 +340,7 @@ extern "system" {
     fn CloseClipboard() -> BOOL;
     fn SetCapture(hWnd: HWND) -> HWND;
     fn ReleaseCapture() -> BOOL;
-    fn GetClientRect(hWnd: HWND, lpRect: *mut RECT) -> BOOL;
     fn ExcludeClipRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32) -> i32;
-    fn IsWindowVisible(hWnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -374,7 +371,6 @@ extern "system" {
     fn BitBlt(hdc: HDC, x: i32, y: i32, cx: i32, cy: i32, hdcSrc: HDC, x1: i32, y1: i32, rop: DWORD) -> BOOL;
     fn CreateSolidBrush(color: COLORREF) -> HBRUSH;
     fn CreatePen(iStyle: i32, cWidth: i32, color: COLORREF) -> HPEN;
-    fn CreateRoundRectRgn(x1: i32, y1: i32, x2: i32, y2: i32, w: i32, h: i32) -> HRGN;
     fn RoundRect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, height: i32) -> BOOL;
     fn SetBkMode(hdc: HDC, mode: i32) -> i32;
     fn SetTextColor(hdc: HDC, color: COLORREF) -> COLORREF;
@@ -424,7 +420,6 @@ extern "system" {
     ) -> HINSTANCE;
 }
 
-type FnDwmSetWindowAttribute = unsafe extern "system" fn(HWND, DWORD, *const core::ffi::c_void, DWORD) -> i32;
 type FnGdiplusStartup = unsafe extern "system" fn(*mut ULONG_PTR, *const GdiplusStartupInput, *mut core::ffi::c_void) -> i32;
 type FnGdiplusShutdown = unsafe extern "system" fn(ULONG_PTR);
 type FnGdipCreateBitmapFromHBITMAP = unsafe extern "system" fn(HBITMAP, HANDLE, *mut HANDLE) -> i32;
@@ -432,7 +427,6 @@ type FnGdipSaveImageToFile = unsafe extern "system" fn(HANDLE, *const WCHAR, *co
 type FnGdipDisposeImage = unsafe extern "system" fn(HANDLE) -> i32;
 
 struct DynApis {
-    dwm_set_attr: Option<FnDwmSetWindowAttribute>,
     gp_startup: Option<FnGdiplusStartup>,
     gp_shutdown: Option<FnGdiplusShutdown>,
     gp_from_hbitmap: Option<FnGdipCreateBitmapFromHBITMAP>,
@@ -441,7 +435,6 @@ struct DynApis {
 }
 
 unsafe fn load_dyn_apis() -> DynApis {
-    let dwm = LoadLibraryW(wide("dwmapi.dll").as_ptr());
     let gp = LoadLibraryW(wide("gdiplus.dll").as_ptr());
 
     macro_rules! sym {
@@ -456,7 +449,6 @@ unsafe fn load_dyn_apis() -> DynApis {
     }
 
     DynApis {
-        dwm_set_attr: sym!(dwm, "DwmSetWindowAttribute", FnDwmSetWindowAttribute),
         gp_startup: sym!(gp, "GdiplusStartup", FnGdiplusStartup),
         gp_shutdown: sym!(gp, "GdiplusShutdown", FnGdiplusShutdown),
         gp_from_hbitmap: sym!(gp, "GdipCreateBitmapFromHBITMAP", FnGdipCreateBitmapFromHBITMAP),
@@ -466,15 +458,6 @@ unsafe fn load_dyn_apis() -> DynApis {
 }
 
 static mut APIS: Option<DynApis> = None;
-
-unsafe fn DwmSetWindowAttribute(hwnd: HWND, attr: DWORD, pv: *const core::ffi::c_void, cb: DWORD) -> i32 {
-    if let Some(ref apis) = APIS {
-        if let Some(f) = apis.dwm_set_attr {
-            return f(hwnd, attr, pv, cb);
-        }
-    }
-    -1
-}
 
 unsafe fn GdiplusStartup(token: *mut ULONG_PTR, input: *const GdiplusStartupInput, output: *mut core::ffi::c_void) -> i32 {
     if let Some(ref apis) = APIS {
@@ -552,18 +535,33 @@ fn save_dir() -> PathBuf {
 }
 
 static CAPTURING: AtomicBool = AtomicBool::new(false);
+static LAST_DONE_TICK: AtomicU64 = AtomicU64::new(0);
+
+unsafe fn flush_hotkeys_and_finish() {
+    let mut msg: MSG = zeroed();
+    while PeekMessageW(&mut msg, null_mut(), WM_HOTKEY, WM_HOTKEY, PM_REMOVE) != 0 {}
+    LAST_DONE_TICK.store(GetTickCount64(), Ordering::SeqCst);
+    CAPTURING.store(false, Ordering::SeqCst);
+}
 
 struct AppState {
     hinstance: HINSTANCE,
     tray_hwnd: HWND,
-    bar_hwnd: HWND,
     overlay_hwnd: HWND,
     tray_icon: HICON,
+    hand_cursor: HCURSOR,
+    cross_cursor: HCURSOR,
+    bar_visible: bool,
     bar_hover: i32, // 0 none, 1 full, 2 region, 3 cancel
+    bar_rect: RECT,
+    active_mon_client: RECT,
+    active_mon_screen: RECT,
     frozen_bmp: HBITMAP,
     frozen_dc: HDC,
     dim_bmp: HBITMAP,
     dim_dc: HDC,
+    back_bmp: HBITMAP,
+    back_dc: HDC,
     virt_rect: RECT,
     dragging: bool,
     start_pt: POINT,
@@ -595,7 +593,7 @@ unsafe fn create_custom_tray_icon() -> HICON {
     let mut bmi: BITMAPINFO = zeroed();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
     bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = -size; // top-down
+    bmi.bmiHeader.biHeight = -size;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -615,34 +613,23 @@ unsafe fn create_custom_tray_icon() -> HICON {
             let dy = y as f32 - cy;
             let dist = (dx * dx + dy * dy).sqrt();
             let idx = (y * size + x) as usize;
-            if dist <= 14.5 {
-                // Dark circle background (BGRA)
-                pixels[idx] = 0xFF1E1818;
-            } else {
-                pixels[idx] = 0x00000000;
-            }
+            pixels[idx] = if dist <= 14.5 { 0xFF1E1818 } else { 0x00000000 };
         }
     }
 
-    // Cyan viewfinder corners (#38BDF8 -> BGRA 0xFFF8BD38)
     let cyan: u32 = 0xFFF8BD38;
     for i in 0..6 {
         for t in 0..2 {
-            // top-left
             pixels[((8 + t) * size + (8 + i)) as usize] = cyan;
             pixels[((8 + i) * size + (8 + t)) as usize] = cyan;
-            // top-right
             pixels[((8 + t) * size + (23 - i)) as usize] = cyan;
             pixels[((8 + i) * size + (23 - t)) as usize] = cyan;
-            // bottom-left
             pixels[((23 - t) * size + (8 + i)) as usize] = cyan;
             pixels[((23 - i) * size + (8 + t)) as usize] = cyan;
-            // bottom-right
             pixels[((23 - t) * size + (23 - i)) as usize] = cyan;
             pixels[((23 - i) * size + (23 - t)) as usize] = cyan;
         }
     }
-    // White center dot
     for y in 14..18 {
         for x in 14..18 {
             pixels[(y * size + x) as usize] = 0xFFFFFFFF;
@@ -668,7 +655,7 @@ unsafe fn create_custom_tray_icon() -> HICON {
     }
 }
 
-unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: i32, label: &str) -> Vec<u32> {
+unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: i32, label: &str, need_pixels: bool) -> Vec<u32> {
     let dir = save_dir();
     if let Err(e) = std::fs::create_dir_all(&dir) {
         show_balloon("QuickSnap Error", &e.to_string(), NIIF_ERROR);
@@ -682,29 +669,30 @@ unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: 
     BitBlt(mem_dc, 0, 0, w, h, src_dc, src_x, src_y, SRCCOPY);
     SelectObject(mem_dc, old);
 
-    // Extract top-down 32-bit BGRA pixels (hbmp must NOT be selected into mem_dc)
-    let mut bmi: BITMAPINFO = zeroed();
-    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
-    bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    let mut orig_pixels = vec![0u32; (w as usize) * (h as usize)];
-    let got_lines = GetDIBits(
-        mem_dc,
-        hbmp,
-        0,
-        h as UINT,
-        orig_pixels.as_mut_ptr() as *mut _,
-        &mut bmi,
-        DIB_RGB_COLORS,
-    );
-    if got_lines == 0 {
-        orig_pixels.clear();
+    let mut orig_pixels = Vec::new();
+    if need_pixels {
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        orig_pixels = vec![0u32; (w as usize) * (h as usize)];
+        if GetDIBits(
+            mem_dc,
+            hbmp,
+            0,
+            h as UINT,
+            orig_pixels.as_mut_ptr() as *mut _,
+            &mut bmi,
+            DIB_RGB_COLORS,
+        ) == 0
+        {
+            orig_pixels.clear();
+        }
     }
 
-    // Save PNG via GDI+
     let mut st: SYSTEMTIME = zeroed();
     GetLocalTime(&mut st);
     let fname = format!(
@@ -722,7 +710,6 @@ unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: 
         GdipDisposeImage(gp_bmp);
     }
 
-    // Copy to clipboard (clipboard takes ownership of hbmp if SetClipboardData succeeds)
     let mut clip_ok = false;
     if OpenClipboard(get_app().tray_hwnd) != 0 {
         EmptyClipboard();
@@ -738,7 +725,6 @@ unsafe fn save_and_copy_hbitmap(src_dc: HDC, src_x: i32, src_y: i32, w: i32, h: 
     DeleteDC(mem_dc);
     ReleaseDC(null_mut(), screen_dc);
 
-    let _ = SystemTime::now().duration_since(UNIX_EPOCH);
     if save_ok {
         let msg = format!("{} (copied & saved to temp)", label);
         show_balloon("QuickSnap", &msg, NIIF_NONE);
@@ -761,62 +747,6 @@ unsafe fn open_keyboard_settings() {
     let op = wide("open");
     let uri = wide("ms-settings:easeofaccess-keyboard");
     ShellExecuteW(null_mut(), op.as_ptr(), uri.as_ptr(), null(), null(), SW_SHOW);
-}
-
-unsafe fn hide_bar() -> bool {
-    let app = get_app();
-    if !app.bar_hwnd.is_null() && IsWindowVisible(app.bar_hwnd) != 0 {
-        ShowWindow(app.bar_hwnd, SW_HIDE);
-        app.bar_hover = 0;
-        return true;
-    }
-    if !app.bar_hwnd.is_null() {
-        app.bar_hover = 0;
-    }
-    false
-}
-
-unsafe fn show_bar() {
-    if CAPTURING.load(Ordering::SeqCst) {
-        return;
-    }
-    let app = get_app();
-    if app.bar_hwnd.is_null() {
-        let cls = wide("QuickSnapBarClass");
-        let title = wide("QuickSnap");
-        let mut pt: POINT = zeroed();
-        GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi: MONITORINFO = zeroed();
-        mi.cbSize = size_of::<MONITORINFO>() as DWORD;
-        GetMonitorInfoW(mon, &mut mi);
-
-        let w = 372;
-        let h = 56;
-        let x = mi.rcWork.left + (mi.rcWork.right - mi.rcWork.left - w) / 2;
-        let y = mi.rcWork.top + 28;
-
-        app.bar_hwnd = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            cls.as_ptr(),
-            title.as_ptr(),
-            WS_POPUP,
-            x,
-            y,
-            w,
-            h,
-            app.tray_hwnd,
-            null_mut(),
-            app.hinstance,
-            null_mut(),
-        );
-        let pref = DWMWCP_ROUND;
-        DwmSetWindowAttribute(app.bar_hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref as *const _ as *const _, size_of::<i32>() as DWORD);
-    }
-
-    ShowWindow(app.bar_hwnd, SW_SHOW);
-    SetForegroundWindow(app.bar_hwnd);
-    InvalidateRect(app.bar_hwnd, null(), 0);
 }
 
 static mut RIPPLE_DC: HDC = null_mut();
@@ -879,7 +809,7 @@ unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
     let mut bmi: BITMAPINFO = zeroed();
     bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as DWORD;
     bmi.bmiHeader.biWidth = w;
-    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biHeight = -h;
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
@@ -923,14 +853,14 @@ unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
         return;
     }
 
-    // Precompute 257-entry wave LUT (zero sin/cos calls inside the pixel loop)
+    // Long, gentle single rolling wave LUT (no per-pixel sin/cos, no thread spawn stutter)
     let mut lut_disp = [0.0f32; 257];
     let mut lut_slope = [0.0f32; 257];
     for i in 0..=256 {
         let u = ((i as f32) / 128.0 - 1.0) * std::f32::consts::PI;
         let c = 0.5 * (1.0 + u.cos());
         let env = c * c;
-        let phase = u * 1.65;
+        let phase = u * 1.0;
         lut_disp[i] = phase.sin() * env;
         lut_slope[i] = phase.cos() * env;
     }
@@ -941,16 +871,12 @@ unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
     let cy = (h as f32) * 0.5;
     let max_r = (cx * cx + cy * cy).sqrt() * 1.08;
     let min_dim = (w.min(h) as f32).max(64.0);
-    let band = (min_dim * 0.14).clamp(36.0, 150.0);
-    let max_disp = (min_dim * 0.020).clamp(6.0, 20.0);
+    // Longer wavelength + softer amplitude ("giảm bụng sóng, tăng độ dài sóng")
+    let band = (min_dim * 0.28).clamp(90.0, 300.0);
+    let max_disp = (min_dim * 0.008).clamp(3.0, 9.0);
     let lut_scale = 128.0 / band;
 
-    let threads = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(4)
-        .max(1);
-
-    let frames = 18;
+    let frames = 20;
     let wnd_dc = GetDC(hwnd);
 
     let mut has_prev = false;
@@ -964,12 +890,11 @@ unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
         let p = (f as f32) / ((frames - 1) as f32);
         let ease = 1.0 - (1.0 - p).powi(2);
         let wave_r = ease * max_r;
-        let attack = (p / 0.10).min(1.0);
-        let decay = (1.0 - p).powf(1.3);
+        let attack = (p / 0.14).min(1.0);
+        let decay = (1.0 - p).powf(1.25);
         let strength = max_disp * attack * decay;
-        let sheen_amp = 22.0 * attack * decay;
+        let sheen_amp = 11.0 * attack * decay;
 
-        // Restore only the previous frame's dirty box
         if has_prev {
             for py in prev_min_y..=prev_max_y {
                 let row = py * wu;
@@ -988,60 +913,80 @@ unsafe fn show_ripple(x: i32, y: i32, w: i32, h: i32, orig: &[u32]) {
         let min_y = ((cy - outer_r).floor() as i32).max(0) as usize;
         let max_y = ((cy + outer_r).ceil() as i32).min(h - 1) as usize;
 
-        let active_rows = max_y - min_y + 1;
-        let rows_per_thread = (active_rows + threads - 1) / threads;
-        let active_slice = &mut dst[min_y * wu..(max_y + 1) * wu];
-        let lut_disp_ref = &lut_disp;
-        let lut_slope_ref = &lut_slope;
+        // 2×2 block wave evaluation on main thread: 4× fewer sqrt/div/LUT ops, 0 thread-spawn jitter
+        let mut py = min_y;
+        while py <= max_y {
+            let py_f = py as f32 + 0.5;
+            let dy = py_f - cy;
+            let dy2 = dy * dy;
+            let has_row1 = py + 1 <= max_y;
+            let row0 = py * wu;
+            let row1 = (py + 1) * wu;
 
-        std::thread::scope(|s| {
-            for (ci, chunk) in active_slice.chunks_mut(rows_per_thread * wu).enumerate() {
-                let chunk_start_y = min_y + ci * rows_per_thread;
-                let chunk_rows = chunk.len() / wu;
-                s.spawn(move || {
-                    for ry in 0..chunk_rows {
-                        let py = chunk_start_y + ry;
-                        let py_f = py as f32;
-                        let dy = py_f - cy;
-                        let dy2 = dy * dy;
-                        let out_row = &mut chunk[ry * wu..(ry + 1) * wu];
-                        for px in min_x..=max_x {
-                            let px_f = px as f32;
-                            let dx = px_f - cx;
-                            let d2 = dx * dx + dy2;
-                            if d2 < inner_r2 || d2 > outer_r2 || d2 < 1.0 {
-                                continue;
-                            }
-                            let d = d2.sqrt();
-                            let lut_f = (d - wave_r) * lut_scale + 128.0;
-                            let idx = if lut_f <= 0.0 {
-                                0
-                            } else if lut_f >= 256.0 {
-                                256
-                            } else {
-                                lut_f as usize
-                            };
+            let mut px = min_x;
+            while px <= max_x {
+                let px_f = px as f32 + 0.5;
+                let dx = px_f - cx;
+                let d2 = dx * dx + dy2;
+                if d2 >= inner_r2 && d2 <= outer_r2 && d2 >= 1.0 {
+                    let d = d2.sqrt();
+                    let lut_f = (d - wave_r) * lut_scale + 128.0;
+                    let idx = if lut_f <= 0.0 {
+                        0
+                    } else if lut_f >= 256.0 {
+                        256
+                    } else {
+                        lut_f as usize
+                    };
 
-                            let disp = lut_disp_ref[idx] * strength;
-                            let slope = lut_slope_ref[idx];
-                            let inv_d = 1.0 / d;
-                            let ux = dx * inv_d;
-                            let uy = dy * inv_d;
+                    let disp = lut_disp[idx] * strength;
+                    let slope = lut_slope[idx];
+                    let inv_d = 1.0 / d;
+                    let ux = dx * inv_d;
+                    let uy = dy * inv_d;
+                    let ox = ux * disp;
+                    let oy = uy * disp;
+                    let light = ((ux * -0.707 + uy * -0.707) * slope * sheen_amp) as i32;
+                    let light_b = light + (light / 8);
 
+                    let has_col1 = px + 1 <= max_x;
+
+                    let (mut b, mut g, mut r) = sample_bilinear_fast(orig, wu, hu, px as f32 - ox, py as f32 - oy);
+                    r = (r + light).clamp(0, 255);
+                    g = (g + light).clamp(0, 255);
+                    b = (b + light_b).clamp(0, 255);
+                    dst[row0 + px] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+
+                    if has_col1 {
+                        let (mut b, mut g, mut r) =
+                            sample_bilinear_fast(orig, wu, hu, (px + 1) as f32 - ox, py as f32 - oy);
+                        r = (r + light).clamp(0, 255);
+                        g = (g + light).clamp(0, 255);
+                        b = (b + light_b).clamp(0, 255);
+                        dst[row0 + px + 1] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    }
+                    if has_row1 {
+                        let (mut b, mut g, mut r) =
+                            sample_bilinear_fast(orig, wu, hu, px as f32 - ox, (py + 1) as f32 - oy);
+                        r = (r + light).clamp(0, 255);
+                        g = (g + light).clamp(0, 255);
+                        b = (b + light_b).clamp(0, 255);
+                        dst[row1 + px] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+
+                        if has_col1 {
                             let (mut b, mut g, mut r) =
-                                sample_bilinear_fast(orig, wu, hu, px_f - ux * disp, py_f - uy * disp);
-
-                            let light = ((ux * -0.707 + uy * -0.707) * slope * sheen_amp) as i32;
+                                sample_bilinear_fast(orig, wu, hu, (px + 1) as f32 - ox, (py + 1) as f32 - oy);
                             r = (r + light).clamp(0, 255);
                             g = (g + light).clamp(0, 255);
-                            b = (b + light + (light / 8)).clamp(0, 255);
-
-                            out_row[px] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                            b = (b + light_b).clamp(0, 255);
+                            dst[row1 + px + 1] = 0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
                         }
                     }
-                });
+                }
+                px += 2;
             }
-        });
+            py += 2;
+        }
 
         let (bx0, by0, bx1, by1) = if has_prev {
             (
@@ -1102,33 +1047,16 @@ unsafe extern "system" fn flash_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, 
     }
 }
 
-unsafe fn capture_fullscreen() {
-    if CAPTURING.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    if hide_bar() {
-        Sleep(120);
-    }
-
-    let mut pt: POINT = zeroed();
-    GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-    let mut mi: MONITORINFO = zeroed();
-    mi.cbSize = size_of::<MONITORINFO>() as DWORD;
-    GetMonitorInfoW(mon, &mut mi);
-
-    let w = mi.rcMonitor.right - mi.rcMonitor.left;
-    let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
-    let screen_dc = GetDC(null_mut());
-    let orig = save_and_copy_hbitmap(screen_dc, mi.rcMonitor.left, mi.rcMonitor.top, w, h, "Captured full screen");
-    ReleaseDC(null_mut(), screen_dc);
-
-    show_ripple(mi.rcMonitor.left, mi.rcMonitor.top, w, h, &orig);
-    CAPTURING.store(false, Ordering::SeqCst);
-}
-
 unsafe fn cleanup_overlay_bitmaps() {
     let app = get_app();
+    if !app.back_dc.is_null() {
+        DeleteDC(app.back_dc);
+        app.back_dc = null_mut();
+    }
+    if !app.back_bmp.is_null() {
+        DeleteObject(app.back_bmp);
+        app.back_bmp = null_mut();
+    }
     if !app.dim_dc.is_null() {
         DeleteDC(app.dim_dc);
         app.dim_dc = null_mut();
@@ -1147,12 +1075,32 @@ unsafe fn cleanup_overlay_bitmaps() {
     }
 }
 
-unsafe fn capture_region() {
+unsafe fn capture_fullscreen() {
     if CAPTURING.swap(true, Ordering::SeqCst) {
         return;
     }
-    hide_bar();
-    Sleep(140);
+
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as DWORD;
+    GetMonitorInfoW(mon, &mut mi);
+
+    let w = mi.rcMonitor.right - mi.rcMonitor.left;
+    let h = mi.rcMonitor.bottom - mi.rcMonitor.top;
+    let screen_dc = GetDC(null_mut());
+    let orig = save_and_copy_hbitmap(screen_dc, mi.rcMonitor.left, mi.rcMonitor.top, w, h, "Captured full screen", true);
+    ReleaseDC(null_mut(), screen_dc);
+
+    show_ripple(mi.rcMonitor.left, mi.rcMonitor.top, w, h, &orig);
+    flush_hotkeys_and_finish();
+}
+
+unsafe fn start_capture_overlay(show_bar: bool) {
+    if CAPTURING.swap(true, Ordering::SeqCst) {
+        return;
+    }
 
     let app = get_app();
     cleanup_overlay_bitmaps();
@@ -1163,13 +1111,32 @@ unsafe fn capture_region() {
     let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     app.virt_rect = RECT { left: vx, top: vy, right: vx + vw, bottom: vy + vh };
 
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as DWORD;
+    GetMonitorInfoW(mon, &mut mi);
+
+    app.active_mon_screen = mi.rcMonitor;
+    app.active_mon_client = RECT {
+        left: mi.rcMonitor.left - vx,
+        top: mi.rcMonitor.top - vy,
+        right: mi.rcMonitor.right - vx,
+        bottom: mi.rcMonitor.bottom - vy,
+    };
+
+    let bx = (mi.rcWork.left - vx) + (mi.rcWork.right - mi.rcWork.left - BAR_W) / 2;
+    let by = (mi.rcWork.top - vy) + 28;
+    app.bar_rect = RECT { left: bx, top: by, right: bx + BAR_W, bottom: by + BAR_H };
+
     let screen_dc = GetDC(null_mut());
     app.frozen_dc = CreateCompatibleDC(screen_dc);
     app.frozen_bmp = CreateCompatibleBitmap(screen_dc, vw, vh);
     SelectObject(app.frozen_dc, app.frozen_bmp);
     BitBlt(app.frozen_dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY);
 
-    // Precompute dimmed copy for flicker-free painting
+    // Darkened shadow copy over the frozen screen
     app.dim_dc = CreateCompatibleDC(screen_dc);
     app.dim_bmp = CreateCompatibleBitmap(screen_dc, vw, vh);
     SelectObject(app.dim_dc, app.dim_bmp);
@@ -1177,11 +1144,19 @@ unsafe fn capture_region() {
     let rc_all = RECT { left: 0, top: 0, right: vw, bottom: vh };
     FillRect(app.dim_dc, &rc_all, black);
     DeleteObject(black);
-    let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER, BlendFlags: 0, SourceConstantAlpha: 135, AlphaFormat: 0 };
+    let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER, BlendFlags: 0, SourceConstantAlpha: 130, AlphaFormat: 0 };
     GdiAlphaBlend(app.dim_dc, 0, 0, vw, vh, app.frozen_dc, 0, 0, vw, vh, bf);
+
+    // Backbuffer for flicker-free painting of overlay + floating bar
+    app.back_dc = CreateCompatibleDC(screen_dc);
+    app.back_bmp = CreateCompatibleBitmap(screen_dc, vw, vh);
+    SelectObject(app.back_dc, app.back_bmp);
     ReleaseDC(null_mut(), screen_dc);
 
+    app.bar_visible = show_bar;
+    app.bar_hover = 0;
     app.dragging = false;
+
     let cls = wide("QuickSnapOverlayClass");
     let title = wide("QuickSnapOverlay");
     app.overlay_hwnd = CreateWindowExW(
@@ -1202,17 +1177,19 @@ unsafe fn capture_region() {
     UpdateWindow(app.overlay_hwnd);
 }
 
-fn bar_hit_test(x: i32, y: i32) -> i32 {
-    if y < 10 || y > 46 {
+fn hit_bar(bar: RECT, x: i32, y: i32) -> i32 {
+    let lx = x - bar.left;
+    let ly = y - bar.top;
+    if lx < 0 || lx > BAR_W || ly < 10 || ly > 46 {
         return 0;
     }
-    if x >= 10 && x <= 146 {
+    if lx >= 10 && lx <= 146 {
         return 1; // Full screen
     }
-    if x >= 156 && x <= 292 {
+    if lx >= 156 && lx <= 292 {
         return 2; // Region
     }
-    if x >= 302 && x <= 362 {
+    if lx >= 302 && lx <= 362 {
         return 3; // Cancel
     }
     0
@@ -1238,78 +1215,80 @@ unsafe fn draw_bar_button(hdc: HDC, r: RECT, text: &str, bg_color: COLORREF, fon
     SelectObject(hdc, old_f);
 }
 
-unsafe extern "system" fn bar_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            let app = get_app();
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let mut rc: RECT = zeroed();
-            GetClientRect(hwnd, &mut rc);
+unsafe fn draw_floating_bar(hdc: HDC, bar: RECT, hover: i32) {
+    let bg = CreateSolidBrush(rgb(28, 28, 34));
+    let border = CreatePen(PS_SOLID, 1, rgb(76, 76, 92));
+    let old_b = SelectObject(hdc, bg);
+    let old_p = SelectObject(hdc, border);
+    RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, 14, 14);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(bg);
+    DeleteObject(border);
 
-            let bg = CreateSolidBrush(rgb(28, 28, 34));
-            FillRect(hdc, &rc, bg);
-            DeleteObject(bg);
+    let font_name = wide("Segoe UI");
+    let font = CreateFontW(-14, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
 
-            let border = CreateSolidBrush(rgb(72, 72, 86));
-            FrameRect(hdc, &rc, border);
-            DeleteObject(border);
+    let c1 = if hover == 1 { rgb(66, 66, 80) } else { rgb(46, 46, 56) };
+    let c2 = if hover == 2 { rgb(14, 165, 233) } else { rgb(2, 132, 199) };
+    let c3 = if hover == 3 { rgb(220, 38, 38) } else { rgb(52, 52, 62) };
 
-            let font_name = wide("Segoe UI");
-            let font = CreateFontW(-14, 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
+    draw_bar_button(
+        hdc,
+        RECT { left: bar.left + 10, top: bar.top + 10, right: bar.left + 146, bottom: bar.top + 46 },
+        "Toàn màn hình",
+        c1,
+        font,
+    );
+    draw_bar_button(
+        hdc,
+        RECT { left: bar.left + 156, top: bar.top + 10, right: bar.left + 292, bottom: bar.top + 46 },
+        "Khu vực",
+        c2,
+        font,
+    );
+    draw_bar_button(
+        hdc,
+        RECT { left: bar.left + 302, top: bar.top + 10, right: bar.left + 362, bottom: bar.top + 46 },
+        "✕",
+        c3,
+        font,
+    );
+    DeleteObject(font);
+}
 
-            let c1 = if app.bar_hover == 1 { rgb(66, 66, 80) } else { rgb(46, 46, 56) };
-            let c2 = if app.bar_hover == 2 { rgb(14, 165, 233) } else { rgb(2, 132, 199) };
-            let c3 = if app.bar_hover == 3 { rgb(220, 38, 38) } else { rgb(52, 52, 62) };
+unsafe fn finish_overlay_fullscreen(hwnd: HWND) {
+    let app = get_app();
+    let mc = app.active_mon_client;
+    let ms = app.active_mon_screen;
+    let w = mc.right - mc.left;
+    let h = mc.bottom - mc.top;
 
-            draw_bar_button(hdc, RECT { left: 10, top: 10, right: 146, bottom: 46 }, "Toàn màn hình", c1, font);
-            draw_bar_button(hdc, RECT { left: 156, top: 10, right: 292, bottom: 46 }, "Khu vực", c2, font);
-            draw_bar_button(hdc, RECT { left: 302, top: 10, right: 362, bottom: 46 }, "✕", c3, font);
+    ShowWindow(hwnd, SW_HIDE);
+    let orig = save_and_copy_hbitmap(app.frozen_dc, mc.left, mc.top, w, h, "Captured full screen", true);
+    DestroyWindow(hwnd);
+    app.overlay_hwnd = null_mut();
+    app.bar_visible = false;
+    app.bar_hover = 0;
+    app.dragging = false;
+    cleanup_overlay_bitmaps();
 
-            DeleteObject(font);
-            EndPaint(hwnd, &ps);
-            0
-        }
-        WM_MOUSEMOVE => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            let h = bar_hit_test(x, y);
-            let app = get_app();
-            if h != app.bar_hover {
-                app.bar_hover = h;
-                InvalidateRect(hwnd, null(), 0);
-            }
-            0
-        }
-        WM_LBUTTONDOWN => {
-            let x = (lparam & 0xFFFF) as i16 as i32;
-            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
-            match bar_hit_test(x, y) {
-                1 => capture_fullscreen(),
-                2 => capture_region(),
-                3 => { hide_bar(); }
-                _ => {}
-            }
-            0
-        }
-        WM_KEYDOWN => {
-            if wparam == VK_ESCAPE {
-                hide_bar();
-            } else if wparam == VK_1 || wparam == VK_NUMPAD1 {
-                capture_fullscreen();
-            } else if wparam == VK_2 || wparam == VK_NUMPAD2 || wparam == VK_RETURN {
-                capture_region();
-            }
-            0
-        }
-        WM_ACTIVATE => {
-            if (wparam & 0xFFFF) == WA_INACTIVE {
-                hide_bar();
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    show_ripple(ms.left, ms.top, w, h, &orig);
+    flush_hotkeys_and_finish();
+}
+
+unsafe fn cancel_overlay(hwnd: HWND) {
+    let app = get_app();
+    if app.dragging {
+        app.dragging = false;
+        ReleaseCapture();
     }
+    DestroyWindow(hwnd);
+    app.overlay_hwnd = null_mut();
+    app.bar_visible = false;
+    app.bar_hover = 0;
+    cleanup_overlay_bitmaps();
+    flush_hotkeys_and_finish();
 }
 
 fn norm_rect(a: POINT, b: POINT) -> RECT {
@@ -1323,42 +1302,52 @@ fn norm_rect(a: POINT, b: POINT) -> RECT {
 
 unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        WM_SETCURSOR => {
+            let app = get_app();
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            let cx = pt.x - app.virt_rect.left;
+            let cy = pt.y - app.virt_rect.top;
+            if app.bar_visible && hit_bar(app.bar_rect, cx, cy) != 0 {
+                SetCursor(app.hand_cursor);
+            } else {
+                SetCursor(app.cross_cursor);
+            }
+            1
+        }
         WM_PAINT => {
             let app = get_app();
             let mut ps: PAINTSTRUCT = zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             let vw = app.virt_rect.right - app.virt_rect.left;
             let vh = app.virt_rect.bottom - app.virt_rect.top;
+            let bdc = app.back_dc;
 
             if app.dragging {
                 let r = norm_rect(app.start_pt, app.cur_pt);
                 let rw = r.right - r.left;
                 let rh = r.bottom - r.top;
 
-                // Dimmed background outside selection
-                let saved = SaveDC(hdc);
-                ExcludeClipRect(hdc, r.left, r.top, r.right, r.bottom);
-                BitBlt(hdc, 0, 0, vw, vh, app.dim_dc, 0, 0, SRCCOPY);
-                RestoreDC(hdc, saved);
+                let saved = SaveDC(bdc);
+                ExcludeClipRect(bdc, r.left, r.top, r.right, r.bottom);
+                BitBlt(bdc, 0, 0, vw, vh, app.dim_dc, 0, 0, SRCCOPY);
+                RestoreDC(bdc, saved);
 
-                // Clear original image inside selection
                 if rw > 0 && rh > 0 {
-                    BitBlt(hdc, r.left, r.top, rw, rh, app.frozen_dc, r.left, r.top, SRCCOPY);
+                    BitBlt(bdc, r.left, r.top, rw, rh, app.frozen_dc, r.left, r.top, SRCCOPY);
                 }
 
-                // Cyan border
                 let cyan = CreateSolidBrush(rgb(56, 189, 248));
                 let b1 = RECT { left: r.left, top: r.top, right: r.right, bottom: r.top + 2 };
                 let b2 = RECT { left: r.left, top: r.bottom - 2, right: r.right, bottom: r.bottom };
                 let b3 = RECT { left: r.left, top: r.top, right: r.left + 2, bottom: r.bottom };
                 let b4 = RECT { left: r.right - 2, top: r.top, right: r.right, bottom: r.bottom };
-                FillRect(hdc, &b1, cyan);
-                FillRect(hdc, &b2, cyan);
-                FillRect(hdc, &b3, cyan);
-                FillRect(hdc, &b4, cyan);
+                FillRect(bdc, &b1, cyan);
+                FillRect(bdc, &b2, cyan);
+                FillRect(bdc, &b3, cyan);
+                FillRect(bdc, &b4, cyan);
                 DeleteObject(cyan);
 
-                // Dimension badge
                 let text = format!("{} × {}", rw, rh);
                 let bw = 96;
                 let bh = 24;
@@ -1366,30 +1355,64 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM
                 let by = if r.top - bh - 6 >= 4 { r.top - bh - 6 } else { r.bottom + 6 };
                 let badge = RECT { left: bx, top: by, right: bx + bw, bottom: by + bh };
                 let badge_bg = CreateSolidBrush(rgb(24, 24, 30));
-                FillRect(hdc, &badge, badge_bg);
+                FillRect(bdc, &badge, badge_bg);
                 DeleteObject(badge_bg);
 
                 let font_name = wide("Segoe UI");
                 let font = CreateFontW(-13, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_name.as_ptr());
-                SetBkMode(hdc, TRANSPARENT_BK);
-                SetTextColor(hdc, rgb(255, 255, 255));
-                let old_f = SelectObject(hdc, font);
+                SetBkMode(bdc, TRANSPARENT_BK);
+                SetTextColor(bdc, rgb(255, 255, 255));
+                let old_f = SelectObject(bdc, font);
                 let wt = wide(&text);
                 let mut tr = badge;
-                DrawTextW(hdc, wt.as_ptr(), (wt.len() - 1) as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                SelectObject(hdc, old_f);
+                DrawTextW(bdc, wt.as_ptr(), (wt.len() - 1) as i32, &mut tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                SelectObject(bdc, old_f);
                 DeleteObject(font);
             } else {
-                BitBlt(hdc, 0, 0, vw, vh, app.dim_dc, 0, 0, SRCCOPY);
+                BitBlt(bdc, 0, 0, vw, vh, app.dim_dc, 0, 0, SRCCOPY);
+                if app.bar_visible {
+                    draw_floating_bar(bdc, app.bar_rect, app.bar_hover);
+                }
             }
 
+            BitBlt(hdc, 0, 0, vw, vh, bdc, 0, 0, SRCCOPY);
             EndPaint(hwnd, &ps);
             0
         }
         WM_LBUTTONDOWN => {
             let app = get_app();
-            app.dragging = true;
             let pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+            if app.bar_visible {
+                match hit_bar(app.bar_rect, pt.x, pt.y) {
+                    1 => {
+                        finish_overlay_fullscreen(hwnd);
+                        return 0;
+                    }
+                    2 => {
+                        app.bar_visible = false;
+                        app.bar_hover = 0;
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                    3 => {
+                        cancel_overlay(hwnd);
+                        return 0;
+                    }
+                    _ => {
+                        // Clicking anywhere outside the bar immediately defaults to Region drag
+                        app.bar_visible = false;
+                        app.bar_hover = 0;
+                        app.dragging = true;
+                        app.start_pt = pt;
+                        app.cur_pt = pt;
+                        SetCapture(hwnd);
+                        InvalidateRect(hwnd, null(), 0);
+                        return 0;
+                    }
+                }
+            }
+
+            app.dragging = true;
             app.start_pt = pt;
             app.cur_pt = pt;
             SetCapture(hwnd);
@@ -1398,9 +1421,16 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM
         }
         WM_MOUSEMOVE => {
             let app = get_app();
+            let pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
             if app.dragging {
-                app.cur_pt = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
+                app.cur_pt = pt;
                 InvalidateRect(hwnd, null(), 0);
+            } else if app.bar_visible {
+                let h = hit_bar(app.bar_rect, pt.x, pt.y);
+                if h != app.bar_hover {
+                    app.bar_hover = h;
+                    InvalidateRect(hwnd, &app.bar_rect, 0);
+                }
             }
             0
         }
@@ -1417,39 +1447,35 @@ unsafe extern "system" fn overlay_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM
                 ShowWindow(hwnd, SW_HIDE);
                 if rw >= 4 && rh >= 4 {
                     let lbl = format!("Captured region {}×{}", rw, rh);
-                    let orig = save_and_copy_hbitmap(app.frozen_dc, r.left, r.top, rw, rh, &lbl);
-                    show_ripple(app.virt_rect.left + r.left, app.virt_rect.top + r.top, rw, rh, &orig);
+                    // No ripple effect on Region capture
+                    let _ = save_and_copy_hbitmap(app.frozen_dc, r.left, r.top, rw, rh, &lbl, false);
                 }
                 DestroyWindow(hwnd);
                 app.overlay_hwnd = null_mut();
+                app.bar_visible = false;
+                app.bar_hover = 0;
                 cleanup_overlay_bitmaps();
-                CAPTURING.store(false, Ordering::SeqCst);
+                flush_hotkeys_and_finish();
             }
             0
         }
         WM_RBUTTONDOWN | WM_RBUTTONUP => {
-            let app = get_app();
-            if app.dragging {
-                app.dragging = false;
-                ReleaseCapture();
-            }
-            DestroyWindow(hwnd);
-            app.overlay_hwnd = null_mut();
-            cleanup_overlay_bitmaps();
-            CAPTURING.store(false, Ordering::SeqCst);
+            cancel_overlay(hwnd);
             0
         }
         WM_KEYDOWN => {
+            let app = get_app();
             if wparam == VK_ESCAPE {
-                let app = get_app();
-                if app.dragging {
-                    app.dragging = false;
-                    ReleaseCapture();
-                }
-                DestroyWindow(hwnd);
-                app.overlay_hwnd = null_mut();
-                cleanup_overlay_bitmaps();
-                CAPTURING.store(false, Ordering::SeqCst);
+                cancel_overlay(hwnd);
+            } else if !app.dragging && (wparam == VK_1 || wparam == VK_NUMPAD1) {
+                finish_overlay_fullscreen(hwnd);
+            } else if app.bar_visible
+                && !app.dragging
+                && (wparam == VK_2 || wparam == VK_NUMPAD2 || wparam == VK_RETURN)
+            {
+                app.bar_visible = false;
+                app.bar_hover = 0;
+                InvalidateRect(hwnd, null(), 0);
             }
             0
         }
@@ -1483,8 +1509,15 @@ unsafe fn show_tray_menu() {
 unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_HOTKEY => {
+            let app = get_app();
+            if CAPTURING.load(Ordering::SeqCst)
+                || !app.overlay_hwnd.is_null()
+                || GetTickCount64().saturating_sub(LAST_DONE_TICK.load(Ordering::SeqCst)) < 200
+            {
+                return 0;
+            }
             if wparam as i32 == HOTKEY_ID {
-                show_bar();
+                start_capture_overlay(true);
             } else if wparam as i32 == HOTKEY_ID_QUICK_FULL {
                 capture_fullscreen();
             }
@@ -1495,14 +1528,14 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, l
             if ev == WM_RBUTTONUP {
                 show_tray_menu();
             } else if ev == WM_LBUTTONDBLCLK {
-                show_bar();
+                start_capture_overlay(true);
             }
             0
         }
         WM_COMMAND => {
             match wparam & 0xFFFF {
                 IDM_FULLSCREEN => capture_fullscreen(),
-                IDM_REGION => capture_region(),
+                IDM_REGION => start_capture_overlay(false),
                 IDM_OPEN_DIR => open_save_dir(),
                 IDM_SETTINGS => open_keyboard_settings(),
                 IDM_EXIT => {
@@ -1521,10 +1554,6 @@ unsafe extern "system" fn tray_wnd_proc(hwnd: HWND, msg: UINT, wparam: WPARAM, l
             nid.hWnd = hwnd;
             nid.uID = TRAY_ICON_ID;
             Shell_NotifyIconW(NIM_DELETE, &mut nid);
-            if !app.bar_hwnd.is_null() {
-                DestroyWindow(app.bar_hwnd);
-                app.bar_hwnd = null_mut();
-            }
             if !app.overlay_hwnd.is_null() {
                 DestroyWindow(app.overlay_hwnd);
                 app.overlay_hwnd = null_mut();
@@ -1588,21 +1617,6 @@ fn main() {
         };
         RegisterClassW(&wc_tray);
 
-        let bar_cls = wide("QuickSnapBarClass");
-        let wc_bar = WNDCLASSW {
-            style: 0,
-            lpfnWndProc: Some(bar_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: null_mut(),
-            hCursor: LoadCursorW(null_mut(), IDC_HAND as *const WCHAR),
-            hbrBackground: null_mut(),
-            lpszMenuName: null(),
-            lpszClassName: bar_cls.as_ptr(),
-        };
-        RegisterClassW(&wc_bar);
-
         let ov_cls = wide("QuickSnapOverlayClass");
         let wc_ov = WNDCLASSW {
             style: 0,
@@ -1649,18 +1663,27 @@ fn main() {
         );
 
         let tray_icon = create_custom_tray_icon();
+        let hand_cursor = LoadCursorW(null_mut(), IDC_HAND as *const WCHAR);
+        let cross_cursor = LoadCursorW(null_mut(), IDC_CROSS as *const WCHAR);
 
         let state = Box::new(AppState {
             hinstance,
             tray_hwnd,
-            bar_hwnd: null_mut(),
             overlay_hwnd: null_mut(),
             tray_icon,
+            hand_cursor,
+            cross_cursor,
+            bar_visible: false,
             bar_hover: 0,
+            bar_rect: zeroed(),
+            active_mon_client: zeroed(),
+            active_mon_screen: zeroed(),
             frozen_bmp: null_mut(),
             frozen_dc: null_mut(),
             dim_bmp: null_mut(),
             dim_dc: null_mut(),
+            back_bmp: null_mut(),
+            back_dc: null_mut(),
             virt_rect: zeroed(),
             dragging: false,
             start_pt: zeroed(),
