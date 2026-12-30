@@ -48,14 +48,17 @@ Measured directly on this test machine:
 
 ### Memory & Footprint Comparison
 
-| Tool / Version | Stack | Idle Private RAM | Idle Working Set | Active / Capture Spike | Binary Size | Threads / Handles | External Deps |
-| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |
-| **QuickSnap v2.4.0** *(current)* | **Pure Rust + Win32** | **`1.61–2.20 MB`** | **`10.8–16.7 MB`** | **`2.39 MB` Private** (`23.1 MB` WS) | **285 KB** | 4 / ~200 | **0 crates** |
-| QuickSnap v1.0.0 *(legacy)* | C# + .NET WinForms | — | `29.0–30.1 MB` | — | 17 KB | — | `.NET Framework 4.x` |
-| **Windows 11 Snipping Tool** (`11.2605.36.0`) | WinUI 3 / XAML | `0 MB` *(closed)* | `0 MB` *(closed)* | **`391.7 MB`** (`184.9 + 206.8 MB`, 2 procs) | System app | — | Windows App SDK |
-| **NVIDIA Overlay** (`Alt+Z`) | Chromium / Overlay | — | **`452–488 MB`** (5 procs) | — | Bundled | — | NVIDIA App |
+| Tool / Version | Stack | Idle Private RAM | Idle Working Set | Active / Capture Spike | Binary Size | External Deps |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **QuickSnap v2.4.0** *(measured)* | **Pure Rust + Win32** | **`1.61–2.20 MB`** | **`10.8–16.7 MB`** | **`2.39 MB` Private** (`23.1 MB` WS) | **285 KB** | **0 crates** |
+| QuickSnap v1.0.0 *(legacy, measured)* | C# + .NET WinForms | — | `29.0–30.1 MB` | — | 17 KB | `.NET Framework 4.x` |
+| **Windows 11 Snipping Tool** *(measured)* | WinUI 3 / XAML | `0 MB` *(closed)* | `0 MB` *(closed)* | **`391.7 MB`** (`184.9 + 206.8 MB`) | System app | Windows App SDK |
+| **WinShotX** *(published)* | Rust + Tauri 2 | — | `~33 MB` | — | — | WebView2 |
+| **ShareX** *(typical)* | C# + .NET | — | `~50–120 MB` | — | — | `.NET` runtime *(full suite)* |
 
-> **Honest trade-off note:** Windows 11 Snipping Tool uses **`0 MB` RAM when closed** because `explorer.exe` natively intercepts `PrtSc` on demand. QuickSnap stays resident in the tray for **`~1.6–2.2 MB` Private RAM** so every capture avoids the **`~392 MB` WinUI launch spike**, saves directly to `%TEMP%\Screenshots`, copies to clipboard immediately, and blocks hotkey spam.
+> **Honest notes:**
+> - Rows marked *(measured)* were recorded directly on the test machine above (4 threads / ~200 handles idle for QuickSnap v2.4.0). *WinShotX* (`~33 MB`) and *ShareX* (`~50–120 MB`) are published/typical reference ranges—ShareX is a much larger all-in-one suite (video/GIF recording, OCR, uploaders, workflows).
+> - Windows 11 Snipping Tool uses **`0 MB` RAM when closed** because `explorer.exe` natively intercepts `PrtSc` on demand. QuickSnap stays resident in the tray for **`~1.6–2.2 MB` Private RAM** so every capture avoids the **`~392 MB` WinUI launch spike**, saves directly to `%TEMP%\Screenshots`, copies to clipboard immediately, and blocks hotkey spam.
 
 ### Performance & Stress Tests
 
