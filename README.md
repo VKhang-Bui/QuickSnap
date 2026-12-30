@@ -1,47 +1,127 @@
 # QuickSnap
 
-A tiny, **zero-dependency pure Rust + Win32** Windows screenshot utility (~260 KB standalone `.exe`, **~1.6 MB private RAM**, ~9.7 MB working set — no `.NET`, no Electron, no WebView2, no external crates).
+> Ultra-lightweight, zero-dependency Windows screenshot utility written in **pure Rust + native Win32 API** — **0 external crates**, **285 KB** standalone `.exe`, **~1.6–2.2 MB private RAM**, **no `.NET`, no Electron, no WebView2**.
 
-## Features
-- **Press `PrtSc`** to freeze & dim the screen with a rounded dark floating capture bar:
-  - **Toàn màn hình** (Full screen — hotkey `1`)
-  - **Khu vực** (Region drag-select overlay with live `W × H` badge — hotkey `2` / `Enter`, **no ripple**)
-  - **Click & drag anywhere on the dimmed screen** to start a **Region** capture immediately without clicking the bar first
-  - **`✕`** (Cancel — hotkey `Esc` or right-click)
-- **Press `Shift + PrtSc`** to **instant-capture full screen** without opening the overlay.
-- Gentle, long-wavelength **60 FPS liquid-glass water ripple** on **full-screen** captures (2×2 block LUT + fixed-point bilinear sampling, zero external crates, zero borders).
-- **Anti-spam hotkey queue flushing** so pressing `PrtSc` / `Shift + PrtSc` rapidly only captures once instead of stacking up repeats.
-- **DPI-aware** and **multi-monitor** virtual screen support.
-- Automatically **copies to Clipboard** and **saves PNG** (via native `gdiplus.dll`) to `%TEMP%\Screenshots`.
-- Runs quietly in the **system tray** with a custom icon and quick menu (capture, open temp folder, open Windows `PrtSc` settings, exit).
-- Single-instance safe (`CreateMutexW`).
+<p align="left">
+  <img src="https://img.shields.io/badge/Rust-0%20crates-orange?logo=rust" alt="Rust 0 crates" />
+  <img src="https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011-0078D6?logo=windows" alt="Windows 10/11" />
+  <img src="https://img.shields.io/badge/Binary-285%20KB-2ea44f" alt="Binary 285 KB" />
+  <img src="https://img.shields.io/badge/Private%20RAM-~1.6--2.2%20MB-38bdf8" alt="Private RAM" />
+  <img src="https://img.shields.io/badge/Release-v2.4.0-6366f1" alt="Release v2.4.0" />
+  <img src="https://img.shields.io/badge/License-MIT-lightgrey" alt="License MIT" />
+</p>
 
-## Performance (v2.0.0 Rust vs v1.0.0 C#)
-| Version | Stack | Private RAM | Working Set | Binary Size |
-| :--- | :--- | ---: | ---: | ---: |
-| **v2.0.0 (Current)** | **Pure Rust + Win32 (0 crates)** | **~1.6 MB** | **~9.7 MB** | 260 KB |
-| v1.0.0 (Legacy) | C# + .NET Framework WinForms | — | ~30.1 MB | 17 KB |
+---
 
-## Build (Rust)
-```powershell
-cargo build --release
-```
-Output: `target\release\QuickSnap.exe` (dynamically loads `dwmapi.dll` and `gdiplus.dll`, so it compiles cleanly with `stable-x86_64-pc-windows-gnu` without extra import libraries).
+## Highlights
 
-*(Legacy C# source `QuickSnap.cs` and `build.ps1` are kept in the repo for zero-install builds using Windows' built-in `csc.exe`.)*
+- **Unified dimmed `PrtSc` overlay:** Freezes and darkens the screen with a rounded dark floating bar (**Toàn màn hình** | **Khu vực** | **✕**), rendered through a flicker-free backbuffer.
+- **Instant Region default:** When the `PrtSc` overlay is open, **click & drag anywhere** outside the bar to start a Region capture immediately — no extra mode click required, and **no wave effect** on Region captures.
+- **Instant Full-Screen (`Shift + PrtSc`):** Captures the monitor under your cursor immediately with a borderless, long-wavelength **60 FPS liquid-glass water ripple** (curves the actual captured screen pixels, zero borders or drawn rings).
+- **Anti-spam hotkey queue flushing:** Rapidly mashing `PrtSc` / `Shift + PrtSc` drains queued `WM_HOTKEY` events via `PeekMessageW(..., PM_REMOVE)` and applies a `200 ms` cooldown so repeated presses never stack up.
+- **Auto-copy & auto-save:** Copies every capture to the Clipboard (`CF_BITMAP`) and saves a timestamped PNG to `%TEMP%\Screenshots` via dynamically loaded `gdiplus.dll`.
+- **DPI-aware & multi-monitor safe:** Handles mixed scaling and full virtual-screen coordinates cleanly.
+- **Single-instance tray app:** Protected by `CreateMutexW`, lives silently in the system tray with quick actions.
 
-## Usage
-1. Download `QuickSnap.exe` from [Releases](../../releases) (or build from source).
-2. If pressing `PrtSc` still opens Windows Snipping Tool:
+---
+
+## Controls & Shortcuts
+
+| Action | Behavior |
+| :--- | :--- |
+| **`PrtSc`** *(or tray double-click)* | Freeze & dim screen with floating bar (**Toàn màn hình** \| **Khu vực** \| **✕**) |
+| **Click & drag anywhere** *(overlay open)* | Immediately hide bar and start **Region** capture (no ripple) |
+| **`Shift + PrtSc`** | Instant **Full-Screen** capture + liquid-glass water ripple |
+| **`1`** *(overlay open)* | Capture **Full-Screen** + ripple |
+| **`2`** / **`Enter`** *(overlay open)* | Hide bar and enter **Region** capture mode |
+| **`Esc`** / **Right-click** | Cancel and close cleanly |
+
+---
+
+## Real-World Benchmarks
+
+Measured directly on this test machine:
+- **OS:** Microsoft Windows 11 Home (Build 26300)
+- **CPU:** AMD Ryzen 7 8745H (8C / 16T)
+- **RAM:** 16 GB (15.3 GB usable)
+- **Display:** 1920×1080 @ 125% DPI
+
+### Memory & Footprint Comparison
+
+| Tool / Version | Stack | Idle Private RAM | Idle Working Set | Active / Capture Spike | Binary Size | Threads / Handles | External Deps |
+| :--- | :--- | ---: | ---: | ---: | ---: | :---: | :--- |
+| **QuickSnap v2.4.0** *(current)* | **Pure Rust + Win32** | **`1.61–2.20 MB`** | **`10.8–16.7 MB`** | **`2.39 MB` Private** (`23.1 MB` WS) | **285 KB** | 4 / ~200 | **0 crates** |
+| QuickSnap v1.0.0 *(legacy)* | C# + .NET WinForms | — | `29.0–30.1 MB` | — | 17 KB | — | `.NET Framework 4.x` |
+| **Windows 11 Snipping Tool** (`11.2605.36.0`) | WinUI 3 / XAML | `0 MB` *(closed)* | `0 MB` *(closed)* | **`391.7 MB`** (`184.9 + 206.8 MB`, 2 procs) | System app | — | Windows App SDK |
+| **NVIDIA Overlay** (`Alt+Z`) | Chromium / Overlay | — | **`452–488 MB`** (5 procs) | — | Bundled | — | NVIDIA App |
+
+> **Honest trade-off note:** Windows 11 Snipping Tool uses **`0 MB` RAM when closed** because `explorer.exe` natively intercepts `PrtSc` on demand. QuickSnap stays resident in the tray for **`~1.6–2.2 MB` Private RAM** so every capture avoids the **`~392 MB` WinUI launch spike**, saves directly to `%TEMP%\Screenshots`, copies to clipboard immediately, and blocks hotkey spam.
+
+### Performance & Stress Tests
+
+| Test | Measured Result |
+| :--- | :--- |
+| **Capture-to-PNG latency** (`Shift + PrtSc`) | **`~85–120 ms`** (including GDI+ PNG encode & clipboard copy) |
+| **Liquid-glass water ripple** (20 frames, 1920×1080) | **`316 ms`** (**~15.8 ms/frame ≈ 60 FPS**) |
+| **Anti-spam stress test** (10× `Shift + PrtSc`, 20 ms apart) | **Exactly `+1` PNG saved** (`0` queued repeats, `0` aftershocks) |
+| **Overlay open & `Esc` dismiss** | Opens and destroys cleanly with no leaked memory |
+
+### Ripple Optimization Progression
+
+| Iteration | Approach | Ripple Duration |
+| :--- | :--- | ---: |
+| v2.3.0 draft | 3× float bilinear + per-pixel `sin`/`cos` + full-buffer copy | `1,594 ms` (~72 ms/frame) |
+| v2.3.0 opt | 257-entry wave LUT + `std::thread::scope` + dirty-rect `BitBlt` | `583 ms` (~26 ms/frame) |
+| **v2.4.0 (final)** | Single-thread **2×2 block** LUT + fixed-point bilinear + dirty-rect | **`316 ms` (~15.8 ms/frame ≈ 60 FPS)** — **5× faster** |
+
+---
+
+## Architecture (Why Zero Crates?)
+
+- **Direct Win32 FFI:** Links only against built-in Windows system libraries (`kernel32`, `user32`, `gdi32`, `shell32`).
+- **Dynamic `gdiplus.dll` loading:** Resolves GDI+ PNG encoder symbols at runtime via `LoadLibraryW` / `GetProcAddress`, so `stable-x86_64-pc-windows-gnu` compiles cleanly with **no MSVC Build Tools** and **no extra import `.lib` files**.
+- **Flicker-free rendering:** Dedicated off-screen backbuffer (`back_dc`) for the dimmed overlay and floating bar; dirty-rect restore + `BitBlt` for the liquid-glass ripple loop.
+- **Wave shader in pure CPU Rust:** Precomputed 257-entry raised-cosine single-wave LUT, 2×2 shared radial displacement vectors, and 8-bit fixed-point integer bilinear sampling for smooth curved refraction with subtle directional crest sheen.
+
+---
+
+## Quick Start
+
+1. Download **`QuickSnap.exe`** from [Releases](../../releases/latest) (or build from source below).
+2. *(Important)* Disable Windows' built-in `PrtSc` Snipping Tool binding so QuickSnap can own the key:
    - Open **Settings → Accessibility → Keyboard**
    - Turn off **Use the Print screen key to open screen capture**
-   - Right-click the QuickSnap tray icon → **Thoát**, then reopen `QuickSnap.exe`.
-3. Press `PrtSc` anywhere to capture.
+   - If QuickSnap was already running, right-click its tray icon → **Thoát**, then reopen `QuickSnap.exe`.
+3. Press **`PrtSc`** for the dimmed menu overlay, or **`Shift + PrtSc`** for instant full-screen capture.
 
-## Auto-start with Windows (optional)
+### Auto-Start with Windows (Optional)
+
 ```powershell
 Set-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'QuickSnap' -Value '"C:\path\to\QuickSnap.exe"'
 ```
 
+---
+
+## Build from Source
+
+### Rust (v2.4.0 — recommended)
+
+```powershell
+cargo build --release
+```
+
+Output: `target\release\QuickSnap.exe` (**~285 KB**). Tested with `rustc 1.101.0` (`stable-x86_64-pc-windows-gnu`, minimal profile).
+
+### Legacy C# (v1.0.0 — zero install, uses Windows' built-in `csc.exe`)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\build.ps1
+```
+
+*(Kept in the repository as `QuickSnap.cs` for reference.)*
+
+---
+
 ## License
-MIT
+
+[MIT](LICENSE) © 2026 [VKhang-Bui](https://github.com/VKhang-Bui)
